@@ -205,7 +205,7 @@ if (FIDESLIB_INSTALL_OPENFHE)
             COMMAND_ERROR_IS_FATAL ANY)
 endif ()
 
-find_package(OpenFHE 1.6.1 CONFIG EXACT REQUIRED PATHS "${OPENFHE_INSTALL_PREFIX}" NO_DEFAULT_PATH)
+find_package(OpenFHE 1.6 CONFIG REQUIRED PATHS "${OPENFHE_INSTALL_PREFIX}" NO_DEFAULT_PATH)
 
 option(BUILD_STATIC "Set to ON to include static versions of the library" ON)
 

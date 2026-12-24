@@ -3,6 +3,8 @@
 //
 
 #include "CudaUtils.cuh"
+#include <atomic>
+#include <cstdlib>
 #include <cassert>
 #include <cstdio>
 #include <list>
@@ -57,7 +59,39 @@ struct LifetimeEntry {
 };
 } // namespace
 
-std::map<std::string, LifetimeEntry> lifetimes_map;
+struct GuardedLifetimesMap {
+    std::map<std::string, LifetimeEntry> map;
+    static std::atomic<bool>& alive() {
+        static std::atomic<bool> flag{ false };
+        return flag;
+    }
+    GuardedLifetimesMap() { alive().store(true, std::memory_order_release); }
+    ~GuardedLifetimesMap() { alive().store(false, std::memory_order_release); }
+};
+
+// LIFETIME ranges sum getBytes() over every live object of a label on each construction,
+// destruction and resize of one of them, i.e. O(live objects) host work per event, even with no
+// profiler attached. Measured on AES-Walsh (N=2^15, RTX 4090): ~39 ms per S-box and a bootstrap
+// that grows from 34 ms to 177 ms with 1408 extra live ciphertexts. Off by default; set
+// FIDESLIB_NVTX_LIFETIME=1 to re-enable the memory ranges. FUNCTION ranges are unaffected.
+static bool LifetimeRangesEnabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("FIDESLIB_NVTX_LIFETIME");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
+}
+
+static std::map<std::string, LifetimeEntry>* get_lifetimes_map() {
+    if (!LifetimeRangesEnabled()) {
+        return nullptr;
+    }
+    static GuardedLifetimesMap instance;
+    if (!GuardedLifetimesMap::alive().load(std::memory_order_acquire)) {
+        return nullptr;
+    }
+    return &instance.map;
+}
 
 std::string CudaNvtxFormatBytes(uint64_t bytes) {
     const double KB = 1024.0;
@@ -77,9 +111,13 @@ std::string CudaNvtxFormatBytes(uint64_t bytes) {
 }
 
 static void NvtxLifetimeRender(const std::string& msg, int count) {
+    auto* lmap = get_lifetimes_map();
+    if (!lmap) {
+        return;
+    }
     using namespace nvtx3;
     int size = msg.size();
-    auto& entry = lifetimes_map[msg];
+    auto& entry = (*lmap)[msg];
 
     // Sum the registered getters per component.
     uint64_t totalBytes = 0;
@@ -136,7 +174,11 @@ void CudaNvtxStart(const std::string msg, NVTX_CATEGORIES cat, int val) {
         nvtxDomainRangePushEx_impl_init_v3(D, reinterpret_cast<const nvtxEventAttributes_t*>(&attr));
         // nvtxRangePushEx(reinterpret_cast<const nvtxEventAttributes_t*>(&attr));
     } else if (cat == LIFETIME) {
-        auto& entry = lifetimes_map[msg];
+        auto* lmap = get_lifetimes_map();
+        if (!lmap) {
+            return;
+        }
+        auto& entry = (*lmap)[msg];
         entry.count += 1;
         NvtxLifetimeRender(msg, entry.count);
     }
@@ -147,8 +189,12 @@ void CudaNvtxStop(const std::string msg, NVTX_CATEGORIES cat) {
     if (cat == FUNCTION) {
         nvtxDomainRangePop(D);
     } else if (cat == LIFETIME) {
-        auto it = lifetimes_map.find(msg);
-        if (it == lifetimes_map.end()) {
+        auto* lmap = get_lifetimes_map();
+        if (!lmap) {
+            return;
+        }
+        auto it = lmap->find(msg);
+        if (it == lmap->end()) {
             return;
         }
         auto& entry = it->second;
@@ -162,7 +208,11 @@ void CudaNvtxStop(const std::string msg, NVTX_CATEGORIES cat) {
 }
 
 void CudaNvtxLifetimeRegisterBytes(const std::string& msg, const void* obj, const NvtxLifetimeBytesProvider& getter, const std::string& component) {
-    auto& entry = lifetimes_map[msg];
+    auto* lmap = get_lifetimes_map();
+    if (!lmap) {
+        return;
+    }
+    auto& entry = (*lmap)[msg];
     entry.objects[component][obj] = getter;
     if (entry.range) {
         NvtxLifetimeRender(msg, entry.count);
@@ -170,8 +220,12 @@ void CudaNvtxLifetimeRegisterBytes(const std::string& msg, const void* obj, cons
 }
 
 void CudaNvtxLifetimeUnregisterBytes(const std::string& msg, const void* obj, const std::string& component) {
-    auto it = lifetimes_map.find(msg);
-    if (it == lifetimes_map.end()) {
+    auto* lmap = get_lifetimes_map();
+    if (!lmap) {
+        return;
+    }
+    auto it = lmap->find(msg);
+    if (it == lmap->end()) {
         return;
     }
     auto& entry = it->second;
@@ -189,8 +243,12 @@ void CudaNvtxLifetimeUnregisterBytes(const std::string& msg, const void* obj, co
 }
 
 void CudaNvtxLifetimeRefresh(const std::string& msg) {
-    auto it = lifetimes_map.find(msg);
-    if (it != lifetimes_map.end() && it->second.range) {
+    auto* lmap = get_lifetimes_map();
+    if (!lmap) {
+        return;
+    }
+    auto it = lmap->find(msg);
+    if (it != lmap->end() && it->second.range) {
         NvtxLifetimeRender(msg, it->second.count);
     }
 }
